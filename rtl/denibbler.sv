@@ -92,13 +92,27 @@ module denibbler #(
   logic [1:0] de_cnt;        // 0..2 epilogue
   logic [5:0] xor_prev;
 
+  // `secondary` is 86 deep with two distinct write sites (prologue match
+  // and the running data-field decode); we leave it as flops because both
+  // factors make BRAM mapping awkward. `primary` is the big win (256 × 6).
   logic [5:0] secondary [0:85];
+  (* ramstyle = "block_ram" *) (* syn_ramstyle = "block_ram" *)
   logic [5:0] primary   [0:255];
 
   // ---------------------------------------------------------------------------
   // Emit
+  //
+  // The emit phase reads `primary` and `secondary` synchronously so they can
+  // be inferred as iCE40 BRAM (`SB_RAM40_4K`) instead of large flop arrays.
+  // Each cycle we issue one read (combinational address driven from
+  // `emit_cnt`) and write the byte computed from the PREVIOUS cycle's
+  // registered read outputs.
   // ---------------------------------------------------------------------------
-  logic [8:0] emit_cnt;      // 0..256
+  logic [8:0] emit_cnt;      // 0..256 (read-issue counter; write trails by 1)
+  logic [5:0] pri_dout_r;    // registered read of primary  [em_i_comb]
+  logic [5:0] sec_dout_r;    // registered read of secondary[em_si_comb]
+  logic [2:0] em_sh_r;       // latched sec_shift_for(em_i) for the cycle's write
+  logic [7:0] em_i_r;        // latched em_i for the cycle's write (dst_addr)
 
   // Recombine helpers (mirror Python).
   function automatic logic [1:0] bitrev2(input logic [1:0] x);
@@ -141,12 +155,14 @@ module denibbler #(
   wire [5:0] df_raw_v  = inv_value ^ xor_prev;
   wire [7:0] df_pi     = 8'd255 - 8'(df_cnt - 10'd86);
 
-  // S_EMIT: payload-recombine helpers (valid only while in S_EMIT).
-  wire [7:0] em_i      = emit_cnt[7:0];
-  wire [6:0] em_si     = sec_idx_for(em_i);
-  wire [2:0] em_sh     = sec_shift_for(em_i);
-  wire [1:0] em_rev    = 2'((secondary[em_si] >> em_sh) & 6'd3);
-  wire [1:0] em_lo2    = bitrev2(em_rev);
+  // S_EMIT read-issue side (combinational, drives the synchronous RAM reads).
+  wire [7:0] em_i_comb  = emit_cnt[7:0];
+  wire [6:0] em_si_comb = sec_idx_for (em_i_comb);
+  wire [2:0] em_sh_comb = sec_shift_for(em_i_comb);
+
+  // S_EMIT write side (uses the previous cycle's REGISTERED reads).
+  wire [1:0] em_rev_r   = 2'((sec_dout_r >> em_sh_r) & 6'd3);
+  wire [1:0] em_lo2_r   = bitrev2(em_rev_r);
 
   // S_RD_AF: pre-computed 4-and-4 decode wires for each (lo_r, src_dout) pair.
   // Only one of these is "the right one" in any given cycle (selected by
@@ -202,6 +218,10 @@ module denibbler #(
       df_cnt         <= 10'd0;
       de_cnt         <= 2'd0;
       emit_cnt       <= 9'd0;
+      pri_dout_r     <= 6'd0;
+      sec_dout_r     <= 6'd0;
+      em_sh_r        <= 3'd0;
+      em_i_r         <= 8'd0;
       xor_prev       <= 6'd0;
       vol_lo_r       <= 8'd0; trk_lo_r <= 8'd0; sec_lo_r <= 8'd0; chk_lo_r <= 8'd0;
       vol_r          <= 8'd0; trk_r    <= 8'd0; sec_r    <= 8'd0;
@@ -213,9 +233,12 @@ module denibbler #(
       dst_we         <= 1'b0;
       done           <= 1'b0;
       error          <= 1'b0;
-      for (int i = 0; i < 3;   i++) hist[i]      <= 8'd0;
-      for (int i = 0; i < 86;  i++) secondary[i] <= 6'd0;
-      for (int i = 0; i < 256; i++) primary[i]   <= 6'd0;
+      for (int i = 0; i < 3; i++) hist[i] <= 8'd0;
+      // `secondary` and `primary` deliberately not reset: every entry is
+      // written during S_RD_DF before being read in S_EMIT, and avoiding
+      // the per-entry reset assignment is what lets yosys map `primary`
+      // (and potentially `secondary`) to an `SB_RAM40_4K` block rather
+      // than to flops.
     end else begin
       dst_we <= 1'b0;
       src_re <= 1'b0;
@@ -383,12 +406,33 @@ module denibbler #(
         end
 
         // ----------------------------- EMIT -------------------------------
+        // Two pipeline stages folded into one always_ff body:
+        //   READ  (issued every cycle while emit_cnt < 256):
+        //     pri_dout_r <= primary  [em_i_comb]
+        //     sec_dout_r <= secondary[em_si_comb]
+        //     em_sh_r    <= em_sh_comb
+        //     em_i_r     <= em_i_comb
+        //   WRITE (fires every cycle for emit_cnt in [1, 256]):
+        //     dst[em_i_r] <= {pri_dout_r, em_lo2_r}    // 1-cycle-delayed
+        //
+        // At emit_cnt==0 we issue the read for byte 0 but skip the write
+        // (the registered reads still hold stale values). At emit_cnt==256
+        // we stop issuing reads but the final write (byte 255) still fires
+        // from the previously-latched em_i_r/pri_dout_r/etc.
         S_EMIT: begin
           if (emit_cnt < 9'd256) begin
-            dst_addr <= 10'(em_i);
-            dst_din  <= {primary[em_i], em_lo2};
+            pri_dout_r <= primary  [em_i_comb];
+            sec_dout_r <= secondary[em_si_comb];
+            em_sh_r    <= em_sh_comb;
+            em_i_r     <= em_i_comb;
+          end
+
+          if ((emit_cnt >= 9'd1) && (emit_cnt <= 9'd256)) begin
+            dst_addr <= 10'(em_i_r);
+            dst_din  <= {pri_dout_r, em_lo2_r};
             dst_we   <= 1'b1;
           end
+
           emit_cnt <= emit_cnt + 9'd1;
         end
 

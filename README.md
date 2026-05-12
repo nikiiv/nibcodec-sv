@@ -126,15 +126,15 @@ usable in cycle K+2). The internal FSMs are designed around this.
 
 ## Synthesis (iCE40, yosys 0.65)
 
-| module     | LUT4 | FFs  | carry | fits LP1K (1280 LUT) | fits UP5K (5280 LUT) |
-|-----------|-----:|-----:|------:|:--------------------:|:--------------------:|
-| nibbler   | 1752 |  865 |   101 |          —           |           ✓          |
-| denibbler | 2903 | 2224 |    61 |          —           |           ✓          |
+| module     | LUT4 | FFs  | carry | BRAMs (SB_RAM40_4K) | fits LP1K (1280 LUT / 16 BRAM) | fits UP5K (5280 LUT / 30 BRAM) |
+|-----------|-----:|-----:|------:|:-------------------:|:------------------------------:|:------------------------------:|
+| nibbler   | 1752 |  865 |   101 |          0          |                —               |                 ✓              |
+| denibbler |  374 |  187 |    65 |          2          |                ✓               |                 ✓              |
 
-The denibbler's flop count is dominated by the internal `primary[256][6]`
-register array (~1536 FFs). Migrating that to a `SB_RAM40_4K` BRAM would
-shrink the design substantially; that refactor is not currently in the
-codebase.
+The denibbler now maps its `primary[256][6]` and `secondary[86][6]` arrays
+into two iCE40 BRAMs via a synchronous-read emit pipeline (see
+`PROJECT.md` § 10 for the refactor details). The nibbler still uses flops
+for its 86-byte `secondary` scratch — small enough that BRAM is unwarranted.
 
 ## Repository layout
 

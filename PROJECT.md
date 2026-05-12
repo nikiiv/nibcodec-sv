@@ -593,6 +593,56 @@ process, and prefer module-scope `wire` for combinational temporaries.
 Both patterns are also clearer for code review — every signal name
 resolves at module scope.
 
+### Finding 4 — Three independent things had to be true for yosys to map an array to `SB_RAM40_4K`
+
+**File:** `rtl/denibbler.sv` (`primary[256][6]` and `secondary[86][6]`).
+
+Default `synth_ice40` left both arrays as flop fans (2900+ LUT4, 2200+ FFs).
+Bringing them down to **374 LUT4 + 187 FFs + 2 BRAMs** (a 92% FF cut and a
+87% LUT cut on the denibbler) required *three* changes in combination —
+any one alone fails:
+
+1. **Synchronous-read shape.** The original `dst_din <= {primary[em_i],
+   em_lo2}` reads the array combinationally inside an NBA RHS. Yosys's
+   `memory_libmap` pass refuses BRAM unless the canonical pattern
+   `rdata <= mem[raddr]` (a dedicated registered read) is present. The
+   `S_EMIT` FSM was re-shaped into a 1-cycle read-then-write pipeline:
+   each cycle issues a sync read of `primary[em_i_comb]` /
+   `secondary[em_si_comb]`, and uses the *previous* cycle's registered
+   `pri_dout_r` / `sec_dout_r` / `em_sh_r` / `em_i_r` to drive the write.
+   Costs +1 cycle of latency at the start of `S_EMIT` and gains a clean
+   sync-read RAM port.
+
+2. **`(* ramstyle = "block_ram" *) (* syn_ramstyle = "block_ram" *)`
+   attribute.** Without the attribute, yosys's heuristic preferred flops
+   even with the sync-read pattern (the arrays are small enough that
+   yosys's cost model didn't *force* BRAM). The attribute upgrades the
+   preference to a hard requirement.
+
+3. **No per-entry reset loop.** The reset block initially contained
+   `for (int i = 0; i < 256; i++) primary[i] <= 6'd0;`. Yosys sees that
+   loop as 256 separate write ports for memory-init purposes; with
+   `ramstyle = block_ram` *forcing* BRAM mapping, the libmap pass then
+   reports `ERROR: no valid mapping found for memory denibbler.primary`
+   because no real BRAM has 256 init ports. The fix: drop the reset
+   assignment for `primary` and `secondary` entirely. iCE40 BRAM is
+   power-up-zeroed by default, and the state machine writes every entry
+   before reading it, so software reset is unnecessary.
+
+`secondary` was an interesting bonus: it has *two* write sites (the
+prologue-match capture in `S_SCAN_DATA` and the running fill in
+`S_RD_DF`), and an earlier attempt to force BRAM on it failed
+("`ERROR: no valid mapping found for memory denibbler.secondary`").
+After dropping its reset loop (step 3), yosys was able to map it too,
+even without the `ramstyle` attribute — the cost model evidently shifted
+once the init-write-port count collapsed.
+
+**Generalization.** For yosys + iCE40, BRAM inference needs all three:
+sync-read pattern, an explicit `ramstyle` hint when the array is
+borderline, and absence of per-entry reset assignments. The reset-loop
+gotcha in particular is silent — Verilator and lint don't flag it, but
+it quietly blocks BRAM mapping no matter what else you do.
+
 ---
 
 ## 11. Progress
@@ -610,10 +660,13 @@ Update the checkbox the moment a phase lands. One source of truth.
 - [x] **P9.** Round-trip testbench `sim/tb_roundtrip.sv` — 65/65 good vectors PASS (nibbler→denibbler reconstructs input exactly).
 - [x] **P10.** `Makefile` + lint clean. Targets: `make selftest | lint | vectors | sim | roundtrip | test | clean`.
 - [x] **P11.** Synthesis sanity (yosys 0.65, `synth_ice40`). Both modules synthesize cleanly (0 problems reported). Area:
-  - `nibbler`:   **1752 SB_LUT4** + **865 FFs** + 101 SB_CARRY
-  - `denibbler`: **2903 SB_LUT4** + **2224 FFs** + 61 SB_CARRY
+  - `nibbler`:   **1752 SB_LUT4** + **865 FFs** + 101 SB_CARRY + 0 BRAMs
+  - `denibbler`: **374 SB_LUT4** + **187 FFs** + 65 SB_CARRY + **2 SB_RAM40_4K**
+    (after the BRAM-mapping refactor — see § 10, "Finding 4")
 
-  Fits comfortably in iCE40 UP5K (5280 LUTs) or HX8K (7680 LUTs). For LP1K (1280 LUTs) the denibbler's `primary[256][6]` flop array (~1536 FFs) would need to be migrated to a `SB_RAM40_4K` BRAM block to fit.
+  Denibbler now fits in iCE40 LP1K (1280 LUTs / 16 BRAMs). Pre-refactor
+  baseline was 2903 LUT4 + 2224 FFs + 0 BRAMs; the BRAM mapping reduced
+  the LUT count by 87% and FFs by 92%.
 
   Required source-level adjustments to be yosys-compatible:
   1. Replace `import nib_pkg::*;` with fully-qualified `nib_pkg::` references at every use site (yosys 0.65's built-in Verilog frontend rejects wildcard `import` inside module bodies).
